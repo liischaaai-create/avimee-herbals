@@ -1,0 +1,2 @@
+# Keep Windows launch files byte-for-byte (CRLF line endings)
+*.cmd -text
