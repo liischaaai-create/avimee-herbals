@@ -1,0 +1,8 @@
+.env
+node_modules/
+
+# Spreadsheets hold real customer addresses — keep them off GitHub.
+*.xlsx
+*.csv
+!RTO_Address_Test_Template.xlsx
+~$*
