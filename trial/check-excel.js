@@ -5,16 +5,15 @@ require('dotenv').config({ path: __dirname + '/.env' });
 const path = require('path');
 const fs = require('fs');
 const ExcelJS = require('exceljs');
-const { checkAddress } = require('./lib/address');
+const { triage } = require('./lib/address');
 
 const MAX_ROWS = Number(process.env.MAX_ROWS || 300);
 
-const RESULT = {
-  READY:          ['Ready to ship',       'FFDCFCE7'],
-  FIXED:          ['Fixed by Google',     'FFDBEAFE'],
-  ASK_CUSTOMER:   ['Ask customer',        'FFFEF9C3'],
-  CHECK_MANUALLY: ['Person should check', 'FFFEE2E2'],
-  ERROR:          ['Error',               'FFE5E7EB'],
+const CATEGORY = {
+  1: ['1 · Deliverable as typed', 'FFDCFCE7'],
+  2: ['2 · Fixed by our system', 'FFDBEAFE'],
+  3: ['3 · Ask customer on WhatsApp', 'FFFEF9C3'],
+  ERROR: ['Error', 'FFE5E7EB'],
 };
 
 // Shopify exports state codes (GJ, MH…); Google understands full names better.
@@ -90,9 +89,9 @@ async function checkAll(rows) {
       const r = rows[i];
       try {
         const lines = r.address.split(/\n/).map(l => l.trim()).filter(Boolean);
-        out[i] = await checkAddress({ lines, city: r.city, state: r.state, pin: r.pin });
+        out[i] = await triage({ lines, city: r.city, state: r.state, pin: r.pin }, { order: r.order });
       } catch (err) {
-        out[i] = { verdict: 'ERROR', error: err.message };
+        out[i] = { category: 'ERROR', error: err.message };
       }
       done++;
       process.stdout.write(`\r  Checked ${done} of ${rows.length}`);
@@ -136,31 +135,33 @@ async function writeResults(file, rows, results) {
     { header: 'PIN code', width: 10 },
     { header: 'What happened', width: 24 },
     { header: 'Correct address (yours)', width: 34 },
-    { header: 'RESULT', width: 20 },
-    { header: 'Address for courier (after Google)', width: 48 },
-    { header: 'What Google changed', width: 40 },
+    { header: 'CATEGORY', width: 22 },
+    { header: 'Address for courier', width: 48 },
+    { header: 'What was changed', width: 40 },
     { header: 'Missing — ask customer', width: 26 },
     { header: 'Problems found', width: 40 },
-    { header: 'How sure is Google', width: 12 },
+    { header: 'WhatsApp message (category 3)', width: 50 },
+    { header: 'How sure', width: 10 },
     { header: 'Map', width: 10 },
     { header: 'Nearest landmark', width: 34 },
-    { header: 'Was Google right? (Yes / No / Partly)', width: 18 },
+    { header: 'Was it right? (Yes / No / Partly)', width: 18 },
     { header: 'Your notes', width: 30 },
   ];
   styleHeader(ws.getRow(1), 'FF1F4E79');
-  ['P1', 'Q1'].forEach(a => { ws.getCell(a).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF7C3AED' } }; });
+  ['Q1', 'R1'].forEach(a => { ws.getCell(a).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF7C3AED' } }; });
 
   rows.forEach((r, i) => {
     const d = results[i];
-    const [label, fill] = RESULT[d.verdict] || RESULT.ERROR;
+    const [label, fill] = CATEGORY[d.category] || CATEGORY.ERROR;
     const list = d.checklist || [];
     const row = ws.addRow([
       r.order, r.address, r.city, r.state, r.pin, r.what, r.correct,
       label,
       d.correctedAddress || '',
-      (d.changes || []).join('\n'),
+      [...(d.changes || []), ...(d.suggestions || []).map(s => `Suggestion only: ${s.replace(/^Spelling fixed:\s*/, '')}`)].join('\n'),
       list.filter(x => x.required && x.status === 'missing').map(x => x.label).join('\n'),
       d.error ? d.error : list.filter(x => x.status === 'problem').map(x => x.note).join('\n'),
+      d.whatsappMessage || '',
       d.confidence || '',
       d.map ? { text: 'Open map', hyperlink: `https://www.google.com/maps?q=${d.map.lat},${d.map.lng}` } : '',
       landmarkText(d.landmarks),
@@ -169,17 +170,18 @@ async function writeResults(file, rows, results) {
     row.alignment = { vertical: 'top', wrapText: true };
     row.getCell(8).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fill } };
     row.getCell(8).font = { bold: true };
-    if (d.map) row.getCell(14).font = { color: { argb: 'FF2563EB' }, underline: true };
-    row.getCell(16).dataValidation = { type: 'list', allowBlank: true, formulae: ['"Yes,No,Partly"'] };
-    row.getCell(16).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F3FF' } };
+    if (d.whatsappMessage) row.getCell(13).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE7FBE9' } };
+    if (d.map) row.getCell(15).font = { color: { argb: 'FF2563EB' }, underline: true };
+    row.getCell(17).dataValidation = { type: 'list', allowBlank: true, formulae: ['"Yes,No,Partly"'] };
+    row.getCell(17).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F3FF' } };
   });
-  ws.autoFilter = { from: 'A1', to: 'Q1' };
+  ws.autoFilter = { from: 'A1', to: 'R1' };
 
-  // Summary — counts update automatically as you fill in "Was Google right?".
+  // Summary — counts update automatically as you fill in "Was it right?".
   const s = wb.addWorksheet('Summary');
-  s.columns = [{ width: 46 }, { width: 14 }, { width: 60 }];
+  s.columns = [{ width: 46 }, { width: 14 }, { width: 64 }];
   const n = rows.length;
-  const count = v => results.filter(r => r.verdict === v).length;
+  const count = c => results.filter(r => r.category === c).length;
   const line = (label, formula, result, note = '', bold = false) => {
     const row = s.addRow([label, { formula, result }, note]);
     if (bold) row.font = { bold: true };
@@ -187,19 +189,17 @@ async function writeResults(file, rows, results) {
   };
   styleHeader(s.addRow(['What we measured', 'Count', 'What it means']), 'FF1F4E79');
   line('Addresses checked', `COUNTA(Results!B2:B${n + 1})`, n);
-  line('Ready to ship', 'COUNTIF(Results!H:H,"Ready to ship")', count('READY'), 'Nothing missing. Send as it is.');
-  line('Fixed by Google', 'COUNTIF(Results!H:H,"Fixed by Google")', count('FIXED'), 'Google filled in or corrected details.');
-  line('Ask customer', 'COUNTIF(Results!H:H,"Ask customer")', count('ASK_CUSTOMER'), 'Something only the customer knows is missing (usually flat number).');
-  line('Person should check', 'COUNTIF(Results!H:H,"Person should check")', count('CHECK_MANUALLY'), 'Conflicting details, e.g. wrong PIN code.');
+  line(CATEGORY[1][0], 'COUNTIF(Results!H:H,"1 ·*")', count(1), 'Complete address. Ship as typed. No Google cost.');
+  line(CATEGORY[2][0], 'COUNTIF(Results!H:H,"2 ·*")', count(2), 'Something was missing or wrong; Google fixed it.');
+  line(CATEGORY[3][0], 'COUNTIF(Results!H:H,"3 ·*")', count(3), 'Send the WhatsApp message: customer shares location + house number.');
   line('Errors', 'COUNTIF(Results!H:H,"Error")', count('ERROR'), 'Could not be checked (see "Problems found").');
-  const auto = count('READY') + count('FIXED');
-  line('Can ship without asking the customer', `IFERROR((B3+B4)/B2,0)`, n ? auto / n : 0, 'Ready + Fixed by Google, as a share of all addresses.', true).getCell(2).numFmt = '0%';
+  line('Can ship without asking the customer', 'IFERROR((B3+B4)/B2,0)', n ? (count(1) + count(2)) / n : 0, 'Category 1 + 2, as a share of all addresses.', true).getCell(2).numFmt = '0%';
   s.addRow([]);
-  styleHeader(s.addRow(['Your review (fill column P on the Results sheet)', 'Count', '']), 'FF7C3AED');
-  line('Google was right', 'COUNTIF(Results!P:P,"Yes")', 0);
-  line('Google was partly right', 'COUNTIF(Results!P:P,"Partly")', 0);
-  line('Google was wrong', 'COUNTIF(Results!P:P,"No")', 0);
-  line('Google accuracy', 'IFERROR((B11+0.5*B12)/(B11+B12+B13),"-")', '-', 'Partly right counts as half.', true).getCell(2).numFmt = '0%';
+  styleHeader(s.addRow(['Your review (fill column Q on the Results sheet)', 'Count', '']), 'FF7C3AED');
+  line('Right', 'COUNTIF(Results!Q:Q,"Yes")', 0);
+  line('Partly right', 'COUNTIF(Results!Q:Q,"Partly")', 0);
+  line('Wrong', 'COUNTIF(Results!Q:Q,"No")', 0);
+  line('Accuracy', 'IFERROR((B10+0.5*B11)/(B10+B11+B12),"-")', '-', 'Partly right counts as half.', true).getCell(2).numFmt = '0%';
 
   // Never overwrite an earlier results file: it may hold the reviewer's Yes/No answers.
   const base = path.join(path.dirname(file), path.basename(file, path.extname(file)) + ' - RESULTS');
@@ -227,7 +227,7 @@ async function writeResults(file, rows, results) {
     console.log(`\n  Found ${rows.length} addresses. Checking with Google and India Post…`);
     const results = await checkAll(rows);
     const outFile = await writeResults(path.resolve(file), rows, results);
-    const tally = Object.keys(RESULT).map(k => `${RESULT[k][0]}: ${results.filter(r => r.verdict === k).length}`).join(' | ');
+    const tally = Object.keys(CATEGORY).map(k => `${CATEGORY[k][0]}: ${results.filter(r => String(r.category) === k).length}`).join(' | ');
     console.log(`  ${tally}\n  Results saved to: ${outFile}\n`);
   } catch (err) {
     console.error(`\n  ${err.message}\n`);

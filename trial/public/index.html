@@ -76,6 +76,14 @@
   .p-optional { background: var(--bg); color: var(--muted); }
   .empty { color: var(--muted); font-style: italic; }
 
+  .cats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+  .cat { padding: 10px 12px; border-radius: 10px; border: 2px solid var(--border); background: var(--surface); color: var(--muted); font-size: 13px; }
+  .cat strong { display: block; font-size: 15px; }
+  .cat.on.c1 { border-color: var(--green); background: var(--green-bg); color: var(--green); }
+  .cat.on.c2 { border-color: var(--blue); background: var(--blue-bg); color: var(--blue); }
+  .cat.on.c3 { border-color: var(--yellow); background: var(--yellow-bg); color: var(--yellow); }
+  .wa { white-space: pre-wrap; font-size: 15px; padding: 14px; background: #e7fbe9; border: 1px solid #b7e4bd; border-radius: 10px; }
+  @media (max-width: 640px) { .cats { grid-template-columns: 1fr; } }
   .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; font-size: 13px; }
 
   details { margin-top: 4px; }
@@ -106,6 +114,10 @@
       <div class="section-label">Try a sample</div>
       <div class="samples" id="samples"></div>
       <form id="addr-form">
+        <div style="margin-bottom:12px;max-width:260px">
+          <label for="f-order">Order number <span class="hint">— optional, used in the WhatsApp message</span></label>
+          <input type="text" id="f-order" placeholder="e.g. #1045">
+        </div>
         <label for="f-lines">Address <span class="hint">— flat/house no., building, street, area, landmark</span></label>
         <textarea id="f-lines" placeholder="e.g. 506A, Union Heights, Opposite Rahul Raj Mall"></textarea>
         <div class="grid">
@@ -214,6 +226,7 @@ const STATUS = {
   fixed:    ['p-fixed', '✎ Fixed by Google'],
   missing:  ['p-missing', '✗ Missing'],
   problem:  ['p-problem', '! Problem'],
+  suggested: ['p-missing', '? Ask customer'],
   optional: ['p-optional', '– Not given'],
 };
 const CONF = { High: 'p-ok', Medium: 'p-missing', Low: 'p-problem' };
@@ -224,7 +237,7 @@ $('addr-form').addEventListener('submit', e => {
     const lines = $('f-lines').value.split(/\n/).map(l => l.trim()).filter(Boolean);
     if (!lines.length) throw new Error('Please type the address first.');
     const d = await post('/api/validate-address', {
-      addressLines: lines, city: $('f-city').value, state: $('f-state').value, postalCode: $('f-pin').value,
+      addressLines: lines, city: $('f-city').value, state: $('f-state').value, postalCode: $('f-pin').value, order: $('f-order').value,
     });
     renderAddress(d);
   });
@@ -233,11 +246,25 @@ $('addr-form').addEventListener('submit', e => {
 function renderAddress(d) {
   const v = VERDICTS[d.verdict];
   const ready = d.verdict === 'READY' || d.verdict === 'FIXED';
+  const cats = [
+    ['1 · Deliverable', 'Ship as typed. No Google cost.'],
+    ['2 · Fixed by our system', 'Google filled in or corrected it.'],
+    ['3 · Ask on WhatsApp', 'Customer sends location + house no.'],
+  ];
   let h = `
+    <div class="cats">${cats.map(([t, s], i) => `<div class="cat c${i + 1} ${d.category === i + 1 ? 'on' : ''}"><strong>${t}</strong>${s}</div>`).join('')}</div>
     <div class="banner ${v.cls}">
       <div class="banner-icon">${v.icon}</div>
       <div><div class="banner-title">${esc(d.title)}</div><div>${esc(d.message)}</div></div>
     </div>
+    ${d.whatsappMessage ? `
+    <div class="card">
+      <div class="section-label">WhatsApp message to send the customer</div>
+      <div class="wa">${esc(d.whatsappMessage)}</div>
+      <div class="actions"><button class="btn btn-secondary" data-copy="${esc(d.whatsappMessage)}" onclick="copyText(this)">Copy</button></div>
+      <p class="note" style="margin-top:10px">When the customer sends their location, paste it in the <strong>Check a location</strong> tab with their house number to get the full address.</p>
+      <p class="note">${esc(d.courierNote)}</p>
+    </div>` : ''}
     <div class="card">
       <div class="section-label">${ready ? 'Address to give the courier' : 'Best guess so far — not ready yet'}</div>
       <div class="final-address">${esc(d.correctedAddress)}</div>
@@ -246,13 +273,19 @@ function renderAddress(d) {
         ${d.map ? `<a class="btn btn-secondary" href="${mapLink(d.map.lat, d.map.lng)}" target="_blank" rel="noopener">See it on Google Maps</a>` : ''}
       </div>
     </div>
+    ${d.suggestions?.length ? `
+    <div class="card">
+      <div class="section-label">Spelling suggestions — optional</div>
+      <p class="note" style="margin-bottom:6px">The address works as typed. These are only suggestions; nothing was changed.</p>
+      <ul class="changes">${d.suggestions.map(c => `<li>${esc(c.replace(/^Spelling fixed:/, 'Could be:'))}</li>`).join('')}</ul>
+    </div>` : `
     <div class="card">
       <div class="section-label">What Google changed</div>
-      ${d.changes.length ? `<ul class="changes">${d.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : '<p class="empty">Nothing — Google did not change anything.</p>'}
-    </div>
+      ${d.changes.length ? `<ul class="changes">${d.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : '<p class="empty">Nothing — no change was needed.</p>'}
+    </div>`}
     <div class="card">
       <div class="section-label">Checklist — what the courier needs</div>
-      <div class="legend">${Object.values(STATUS).map(([c, t]) => `<span class="pill ${c}">${t}</span>`).join('')}</div>
+      <div class="legend">${Object.entries(STATUS).filter(([k]) => k !== 'suggested').map(([, v]) => v).map(([c, t]) => `<span class="pill ${c}">${t}</span>`).join('')}</div>
       <table>
         <thead><tr><th>Detail</th><th class="hide-sm">Customer wrote</th><th>Result</th></tr></thead>
         <tbody>${d.checklist.map(i => `

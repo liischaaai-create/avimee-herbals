@@ -63,6 +63,7 @@ const HOUSE_RE = /\b(?:flat|house|plot|door|room|shop|bungalow|villa|h)\.?\s*(?:
 // Also matches joined names like "Rajivnagar" or "Rampura".
 const STREET_RE = /\b(sector|sec|pocket|block|phase|gali|lane|road|rd|street|marg|path|nagar|colony|layout|cross|main|chowk|wadi|pada|vihar|enclave)\b|\w(nagar|colony|wadi|wada|pada|pura|puram|abad|ganj|vihar|palli)\b/i;
 const BUILDING_RE = /\b(society|soc|socity|soceity|sociaty|societi|apartments?|apts?|appartments?|heights|towers?|residency|residence|complex|enclave|villas?|bungalows?|plaza|mansion|chawl|niwas|nivas|bhavan|bhawan|sadan|kunj|gardens?|homes|building|bldg|flats|shrushti|srushti|sankul|darshan|dham|arcade|park|nest)\b/i;
+const FLOOR_WORDS_RE = /\b(ground|first|second|third|fourth|fifth|\d+(st|nd|rd|th)|upper|lower|top)?\s*(floor|flr)\b|\bmezz?an+ine\b|\bbasement\b|\b(office|shop|flat|unit)\s*(no\.?)?\b/gi;
 const LANDMARK_RE = /\b(near|nr\.?|opp\.?|opposite|behind|beside|next to|in front of)\b/i;
 
 // ── External lookups (read-only) ─────────────────────────────────────────────
@@ -110,19 +111,41 @@ function distanceKm(a, b) {
   return 6371 * 2 * Math.asin(Math.sqrt(h));
 }
 
+// Places Text Search knows many buildings and societies that Geocoding misses.
+async function findPlaceByName(query, centre, maxKm) {
+  const r = await fetch('https://places.googleapis.com/v1/places:searchText', {
+    method: 'POST', timeout: 10000,
+    headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': apiKey(),
+      'X-Goog-FieldMask': 'places.displayName,places.formattedAddress,places.location,places.types,places.addressComponents' },
+    body: JSON.stringify({ textQuery: query, regionCode: 'IN', maxResultCount: 5,
+      locationBias: { circle: { center: { latitude: centre.lat, longitude: centre.lng }, radius: maxKm * 1000 } } }),
+  });
+  const d = await r.json();
+  if (d.error) return [];
+  return (d.places || []).map(p => ({
+    name: p.displayName?.text || '', formatted: p.formattedAddress || '', types: p.types || [],
+    location: { lat: p.location.latitude, lng: p.location.longitude },
+    comps: (p.addressComponents || []).filter(c => c.longText !== 'Unnamed Road').map(c => ({ name: c.longText, types: c.types })),
+  })).filter(p => p.name && distanceKm(centre, p.location) <= maxKm);
+}
+
 const LANDMARK_TYPES = [
   'hindu_temple', 'church', 'mosque', 'school', 'secondary_school', 'university', 'hospital', 'shopping_mall',
-  'supermarket', 'bank', 'post_office', 'police', 'park', 'gas_station', 'bus_station', 'train_station',
-  'subway_station', 'pharmacy', 'movie_theater', 'stadium', 'city_hall', 'library',
+  'bank', 'post_office', 'police', 'park', 'gas_station', 'bus_station', 'train_station',
+  'subway_station', 'movie_theater', 'stadium', 'city_hall', 'library',
 ];
+// Places with many Google reviews are ones locals (and delivery staff) actually know.
+const WELL_KNOWN = 50;
+const SOMEWHAT_KNOWN = 10;
 
 // Places API (New) Nearby Search: well-known places a delivery person can ask for.
 async function nearbyLandmarks(point, radius) {
   const r = await fetch('https://places.googleapis.com/v1/places:searchNearby', {
     method: 'POST', timeout: 10000,
     headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': apiKey(),
-      'X-Goog-FieldMask': 'places.displayName,places.primaryTypeDisplayName,places.location' },
-    body: JSON.stringify({ includedTypes: LANDMARK_TYPES, maxResultCount: 5, rankPreference: 'DISTANCE',
+      'X-Goog-FieldMask': 'places.displayName,places.primaryTypeDisplayName,places.location,places.userRatingCount' },
+    // Primary type only: a consultancy that is merely tagged "bank" is no landmark.
+    body: JSON.stringify({ includedPrimaryTypes: LANDMARK_TYPES, maxResultCount: 20, rankPreference: 'POPULARITY',
       locationRestriction: { circle: { center: { latitude: point.lat, longitude: point.lng }, radius } } }),
   });
   const d = await r.json();
@@ -131,11 +154,18 @@ async function nearbyLandmarks(point, radius) {
       ? 'Landmarks are off: turn on "Places API (New)" for this Google key.'
       : `Landmark search failed: ${d.error.message}` };
   }
-  return { list: (d.places || []).map(p => ({
-    name: p.displayName?.text || '', type: p.primaryTypeDisplayName?.text || '',
+  const all = (d.places || []).map(p => ({
+    name: p.displayName?.text || '', type: p.primaryTypeDisplayName?.text || '', reviews: p.userRatingCount || 0,
     metres: Math.round(distanceKm(point, { lat: p.location.latitude, lng: p.location.longitude }) * 1000),
-  })).filter(p => p.name) };
+  })).filter(p => p.name);
+  // Nearest well-known places first, then somewhat known, then anything else.
+  const tier = p => (p.reviews >= WELL_KNOWN ? 0 : p.reviews >= SOMEWHAT_KNOWN ? 1 : 2);
+  all.sort((a, b) => tier(a) - tier(b) || a.metres - b.metres);
+  return { list: all.slice(0, 5) };
 }
+
+// "Adajan Dn", "Ramnagar (Surat)", "Katargam S.O" → the area name people actually write.
+const cleanOffice = name => name.replace(/\([^)]*\)/g, ' ').replace(/\b(dn|nd|s\.?\s?o|b\.?\s?o|h\.?\s?o)\.?\s*$/i, '').replace(/\s+/g, ' ').trim();
 
 const pinCache = new Map();
 // India Post public PIN directory: confirms the PIN exists and which district/state it belongs to.
@@ -146,7 +176,7 @@ async function indiaPost(pin) {
     const d = await getJson(`https://api.postalpincode.in/pincode/${pin}`);
     const po = d[0]?.PostOffice;
     out = po?.length
-      ? { valid: true, district: po[0].District, state: po[0].State, offices: po.map(p => p.Name) }
+      ? { valid: true, district: po[0].District, state: po[0].State, offices: [...new Set(po.map(p => cleanOffice(p.Name)))] }
       : { valid: false };
   } catch {
     return { valid: null };
@@ -168,11 +198,110 @@ function matchesTyped(g, text) {
   return names.some(n => norm(text).includes(norm(n)) || typed.some(s => similarity(s, n) >= 0.8));
 }
 
-async function checkAddress({ lines, city = '', state = '', pin = '' }) {
+function cleanInput({ lines, city = '', state = '', pin = '' }) {
   lines = lines.map(l => l.trim().replace(/(\s*,)+\s*$/, '').replace(/,(\s*,)+/g, ',')).filter(Boolean);
-  city = city.trim(); state = state.trim(); pin = pin.replace(/\s/g, '');
   const text = lines.join(', ');
-  if (!pin) pin = text.match(/\b[1-9]\d{5}\b/)?.[0] || '';
+  pin = pin.replace(/\s/g, '') || text.match(/\b[1-9]\d{5}\b/)?.[0] || '';
+  return { lines, text, city: city.trim(), state: state.trim(), pin };
+}
+
+// Category 1: a free check (no Google key) — everything present and the area matches India Post's list for the PIN.
+async function quickCheck(input) {
+  const { text, city, state, pin } = cleanInput(input);
+  const segs = text.split(',').map(s => s.trim()).filter(Boolean);
+  const house = text.replace(NUMBERED_PLACE_RE, ' ').match(HOUSE_RE)?.[0].replace(/^[\s,]+/, '').trim();
+  const building = segs.find(s => (BUILDING_RE.test(s) || STREET_RE.test(s)) && !LANDMARK_RE.test(s));
+  const ip = /^[1-9]\d{5}$/.test(pin) ? await indiaPost(pin) : { valid: false };
+  const area = ip.valid ? ip.offices.find(o => norm(text).includes(norm(o))) : '';
+  const cityOk = ip.valid && (city ? looselyEqual(city, ip.district) : norm(text).includes(norm(ip.district)));
+  const stateOk = ip.valid && (!state || looselyEqual(state, ip.state) || similarity(state, ip.state) >= 0.8);
+  if (!(house && building && area && cityOk && stateOk)) return null;
+
+  const finalState = state || ip.state;
+  const parts = [text];
+  [city || ip.district, finalState].forEach(v => { if (v && !norm(parts.join(' ')).includes(norm(v))) parts.push(v); });
+  const typedLandmark = segs.find(s => LANDMARK_RE.test(s));
+  return {
+    category: 1, verdict: 'READY', title: 'Ready to ship',
+    message: 'This address has everything a courier needs, and the area matches the PIN code in India Post records. No Google check was needed.',
+    confidence: 'High', confidenceWhy: 'Checked against India Post records (free). Google was not used, so there was no cost.',
+    correctedAddress: `${parts.join(', ')} - ${pin}`,
+    changes: state ? [] : [`State added from PIN: ${ip.state}`],
+    checklist: [
+      { label: 'Flat / house number', required: true, typed: house, status: 'ok', value: house, note: '' },
+      { label: 'Building / society / street', required: true, typed: building, status: 'ok', value: building, note: '' },
+      { label: 'Area / locality', required: true, typed: area, status: 'ok', value: area, note: `India Post lists ${area} under PIN ${pin}.` },
+      { label: 'Landmark', required: false, typed: typedLandmark || '', status: typedLandmark ? 'ok' : 'optional', value: typedLandmark || '', note: typedLandmark ? '' : 'Not needed — the address is complete.' },
+      { label: 'City', required: true, typed: city, status: city ? 'ok' : 'fixed', value: city || ip.district, note: '' },
+      { label: 'State', required: true, typed: state, status: state ? 'ok' : 'fixed', value: finalState, note: '' },
+      { label: 'PIN code', required: true, typed: pin, status: 'ok', value: pin, note: `India Post confirms: ${ip.district} district.` },
+    ],
+    landmarks: null, map: null, technical: { indiaPost: ip },
+  };
+}
+
+function buildWhatsAppMessage({ order, missing, pinProblem, pin, landmark }) {
+  const need = missing.map(m => m.toLowerCase());
+  const lines = [
+    `Hello! This is Avimee Herbals about your order${order ? ` ${order}` : ''}.`,
+    '',
+    need.length
+      ? `We want to deliver your parcel without delay, but your address is missing: ${need.join(', ')}.`
+      : 'We want to deliver your parcel without delay, but we could not confirm your address.',
+    '',
+    'Please reply here with:',
+    '1. Your current location: tap Attach (paperclip) → Location → "Send your current location"',
+    '2. Your house / flat number and building name',
+  ];
+  if (pinProblem) lines.push(`3. Please also confirm your PIN code (we have ${pin})`);
+  if (landmark) lines.push('', `Is your home near ${landmark}?`);
+  lines.push('', 'Thank you!');
+  return lines.join('\n');
+}
+
+const CATEGORY_TEXT = {
+  1: 'Category 1 · Deliverable as typed',
+  2: 'Category 2 · Fixed by our system',
+  3: 'Category 3 · Ask the customer on WhatsApp',
+};
+
+// Sorts an address into the 3 categories: free check first, Google only if needed, WhatsApp last.
+async function triage(input, { order = '' } = {}) {
+  const quick = await quickCheck(input);
+  if (quick) return { ...quick, categoryText: CATEGORY_TEXT[1] };
+
+  const r = await checkAddress(input);
+  // Category 2 is only for incomplete addresses. A complete address with a spelling slip still delivers,
+  // so it stays in Category 1, ships as typed, and spelling fixes are shown only as suggestions.
+  const filledIn = r.checklist.filter(x => x.required && x.status === 'fixed' && !x.typed);
+  if (r.verdict === 'READY' || (r.verdict === 'FIXED' && !filledIn.length)) {
+    const { text, city, state, pin } = cleanInput(input);
+    const parts = [text];
+    [city, state].forEach(v => { if (v && !norm(parts.join(' ')).includes(norm(v))) parts.push(v); });
+    return {
+      ...r, category: 1, categoryText: CATEGORY_TEXT[1], verdict: 'READY', title: 'Ready to ship',
+      message: 'This address already has everything a courier needs (confirmed with Google). Ship it exactly as the customer typed it.',
+      correctedAddress: parts.join(', ') + (pin && !text.includes(pin) ? ` - ${pin}` : ''),
+      changes: [], suggestions: r.changes,
+    };
+  }
+  if (r.verdict === 'FIXED') return { ...r, category: 2, categoryText: CATEGORY_TEXT[2] };
+
+  const missing = r.checklist.filter(x => x.required && x.status === 'missing').map(x => x.label);
+  const lm = r.checklist.find(x => x.label === 'Landmark');
+  const landmark = ['fixed', 'suggested'].includes(lm?.status) ? lm.value.replace(/^Near\s+/i, '').replace(/\?$/, '') : '';
+  return {
+    ...r, category: 3, categoryText: CATEGORY_TEXT[3],
+    whatsappMessage: buildWhatsAppMessage({
+      order, missing, landmark, pin: cleanInput(input).pin,
+      pinProblem: r.checklist.some(x => x.label === 'PIN code' && x.status === 'problem'),
+    }),
+    courierNote: 'If the customer does not reply before dispatch: ship with a note asking the courier to call the customer for the house number on the delivery day.',
+  };
+}
+
+async function checkAddress(input) {
+  const { lines, text, city, state, pin } = cleanInput(input);
 
   const avPromise = validateAddress(lines, city, state, pin);
   const query = [text, city, state].filter(Boolean).join(', ');
@@ -186,6 +315,22 @@ async function checkAddress({ lines, city = '', state = '', pin = '' }) {
     pinCentre = centre.error ? null : centre.location;
     // Inside a PIN, Google may return just some area of that PIN; only accept it if it matches what was typed.
     gc = !inPin.error && (!inPin.partial || matchesTyped(inPin, text)) ? inPin : { error: 'NOT_IN_PIN' };
+    if (gc.error && pinCentre) {
+      // Look the building up by name in Google's business directory, near the customer's PIN.
+      // Floor and flat words confuse the search, so also try the bare building name. Results vary, so ask 3 ways.
+      const bare = text.replace(FLOOR_WORDS_RE, ' ').replace(NUMBERED_PLACE_RE, ' ').replace(HOUSE_RE, ' ')
+        .replace(/\s*,\s*,+/g, ',').replace(/\s+/g, ' ').replace(/^[\s,]+|[\s,]+$/g, '');
+      const queries = [...new Set([query, `${bare}, ${city || ip.district}`, `${bare} ${pin}`])];
+      const found = (await Promise.all(queries.map(q => findPlaceByName(q, pinCentre, 5)))).flat();
+      const named = found
+        .map(p => ({ p, score: findFuzzy(text, p.name)?.score || 0 }))
+        .filter(x => x.score >= 0.8)
+        .sort((a, b) => b.score - a.score || distanceKm(pinCentre, a.p.location) - distanceKm(pinCentre, b.p.location))[0]?.p;
+      if (named) {
+        gc = { formatted: `${named.name}, ${named.formatted}`, partial: true, location: named.location,
+          types: named.types, comps: named.comps, raw: named, viaPlaces: true };
+      }
+    }
     if (gc.error) {
       const free = await geocodeText(`${query}, ${pin}`);
       const freePin = free.comps?.find(c => c.types.includes('postal_code'))?.name;
@@ -215,6 +360,8 @@ async function checkAddress({ lines, city = '', state = '', pin = '' }) {
   } else if ((city && !gc.comps.some(c => looselyEqual(c.name, city))) ||
              (state && gState && !looselyEqual(gState, state) && similarity(gState, state) < 0.7)) {
     confidence = 'Low'; confidenceWhy = "Google's best match is in a different city or state, so its suggestions were NOT used.";
+  } else if (gc.viaPlaces) {
+    confidence = 'Medium'; confidenceWhy = `Google's map search missed this, but its business directory has "${gc.raw.name}" inside PIN ${pin}'s area. Likely right — check on the map.`;
   } else if (gc.partial || !['PREMISE', 'SUB_PREMISE'].includes(av.granularity)) {
     confidence = 'Medium'; confidenceWhy = 'Google matched only part of this address. Its suggestions are a good guess, not a sure thing.';
   }
@@ -288,7 +435,7 @@ async function checkAddress({ lines, city = '', state = '', pin = '' }) {
 
   // 4. Landmark — the nearest well-known place, searched around the best point we trust.
   const point = useG ? gc.location : pinCentre;
-  const basis = !point ? null : useG && confidence === 'High' ? 'building' : useG ? 'area' : 'pin';
+  const basis = !point ? null : useG && (confidence === 'High' || gc.viaPlaces) ? 'building' : useG ? 'area' : 'pin';
   const landmarks = point ? await nearbyLandmarks(point, { building: 500, area: 1000, pin: 1500 }[basis]) : { error: 'No location found to search around.' };
   if (landmarks.list) landmarks.basis = basis;
   const nearest = landmarks.list?.[0];
@@ -299,7 +446,7 @@ async function checkAddress({ lines, city = '', state = '', pin = '' }) {
     add('Landmark', false, '', 'fixed', `Near ${nearest.name}`, `${nearest.type}, about ${nearest.metres} m from this address.`);
     changes.push(`Landmark added: Near ${nearest.name} (${nearest.metres} m away)`);
   } else if (nearest) {
-    add('Landmark', false, '', 'optional', `Near ${nearest.name}?`, basis === 'pin'
+    add('Landmark', false, '', 'suggested', `Near ${nearest.name}?`, basis === 'pin'
       ? `Nearest known place to the middle of PIN ${pin}: ${nearest.name}. Not checked against the customer's house — ask the customer.`
       : `Nearest known place in this area: ${nearest.name}. Google is not sure of the exact building — confirm with the customer.`);
   } else {
@@ -351,7 +498,9 @@ async function checkAddress({ lines, city = '', state = '', pin = '' }) {
       add('PIN code', true, pin, 'problem', pin, `The customer wrote "${outside.area}", which Google places in PIN ${outside.pin}, not ${pin}. Confirm the PIN with the customer.`);
     } else {
       const confirm = ip.valid ? `India Post confirms: ${ip.district} district.` : 'India Post check was not available right now.';
-      add('PIN code', true, pin, 'ok', pin, outside ? `${confirm} Customer's PIN kept; Google's match in another PIN was ignored.` : confirm);
+      add('PIN code', true, pin, 'ok', pin, outside
+        ? `${confirm} Kept the customer's PIN. Note: the only match Google knows is in ${outside.area || 'another area'}${outside.pin ? `, PIN ${outside.pin}` : ''} — confirm with the customer if unsure.`
+        : confirm);
     }
   } else if (gPin) {
     const ip = await indiaPost(gPin);
@@ -542,4 +691,4 @@ async function checkLocation({ lat, lng, link, flat = '', cityHint = '' }) {
   };
 }
 
-module.exports = { checkAddress, checkLocation, UserError };
+module.exports = { triage, checkAddress, checkLocation, UserError };

@@ -4,7 +4,7 @@ const session = require('express-session');
 const passport = require('passport');
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const path = require('path');
-const { checkAddress, checkLocation, UserError } = require('./lib/address');
+const { triage, checkLocation, UserError } = require('./lib/address');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -49,13 +49,13 @@ function sendError(res, err) {
 }
 
 app.post('/api/validate-address', async (req, res) => {
-  const { addressLines, city, state, postalCode } = req.body || {};
+  const { addressLines, city, state, postalCode, order } = req.body || {};
   const lines = Array.isArray(addressLines)
     ? addressLines.filter(l => typeof l === 'string' && l.trim()).slice(0, 5).map(l => l.slice(0, 300))
     : [];
   if (!lines.length) return res.status(400).json({ error: 'Please type the address first.' });
   try {
-    res.json(await checkAddress({ lines, city: str(city, 100), state: str(state, 100), pin: str(postalCode, 20) }));
+    res.json(await triage({ lines, city: str(city, 100), state: str(state, 100), pin: str(postalCode, 20) }, { order: str(order, 40) }));
   } catch (err) { sendError(res, err); }
 });
 
